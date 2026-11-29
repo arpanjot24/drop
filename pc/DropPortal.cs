@@ -74,6 +74,8 @@ class Portal : Form {
     bool approved, checking, busy, hot, allowShow;
     string status = "";
     readonly Queue<string> queue = new Queue<string>();
+    readonly Dictionary<string, string> relNames = new Dictionary<string, string>();  // file in a dropped folder -> "Folder/sub/name"
+    bool draggingOut;
     readonly UdpClient udp = new UdpClient(0);
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     readonly NotifyIcon tray = new NotifyIcon();
@@ -481,6 +483,16 @@ class Portal : Form {
         });
     }
 
+    // "Folder/sub/a.jpg" from the phone -> "Folder\\sub\\a.jpg", every part made safe, no way to climb out of the save folder.
+    static string SafeRel(string name) {
+        var parts = new List<string>();
+        foreach (var seg in (name ?? "").Split('/', '\\')) {
+            string s = SafeName(seg).Replace(':', '_').Trim().TrimEnd('.');   // ":" never, or "C:" would make Path.Combine leave the save folder
+            if (s.Length > 0) parts.Add(s);
+        }
+        return parts.Count == 0 ? "file" : string.Join("\\", parts.ToArray());
+    }
+
     static string SafeName(string name) {
         name = string.IsNullOrEmpty(name) ? "file" : name;
         foreach (char c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
@@ -491,7 +503,7 @@ class Portal : Form {
     string Download(string target, PhoneItem it, string dest) {
         string path = dest;
         if (path == null) {
-            string dir = SaveDir(), name = SafeName(it.Name);
+            string rel = SafeRel(it.Name), dir = Path.Combine(SaveDir(), Path.GetDirectoryName(rel)), name = Path.GetFileName(rel);
             Directory.CreateDirectory(dir);
             path = Path.Combine(dir, name);
             for (int n = 2; File.Exists(path); n++)
@@ -590,7 +602,13 @@ class Portal : Form {
     // ---- sending ----
     void AddPath(string path) {
         try {
-            if (Directory.Exists(path)) { foreach (var f in Directory.GetFiles(path, "*", SearchOption.AllDirectories)) queue.Enqueue(f); }
+            if (Directory.Exists(path)) {
+                string parent = Path.GetDirectoryName(path.TrimEnd('\\')) ?? path;
+                foreach (var f in Directory.GetFiles(path, "*", SearchOption.AllDirectories)) {
+                    queue.Enqueue(f);
+                    lock (relNames) relNames[f] = f.Substring(parent.Length).TrimStart('\\').Replace('\\', '/');
+                }
+            }
             else if (File.Exists(path)) queue.Enqueue(path);
         } catch { }
     }
@@ -625,7 +643,9 @@ class Portal : Form {
 
     void Upload(string target, string file, string prefix) {
         var info = new FileInfo(file);
-        var r = Request(target, "/up?name=" + Uri.EscapeDataString(info.Name), "PUT");
+        string rel;
+        lock (relNames) if (!relNames.TryGetValue(file, out rel)) rel = info.Name;
+        var r = Request(target, "/up?name=" + Uri.EscapeDataString(rel), "PUT");
         r.ContentLength = info.Length;
         r.AllowWriteStreamBuffering = false;     // stream big files instead of loading them into memory
         r.Timeout = Timeout.Infinite;
@@ -687,7 +707,33 @@ class Portal : Form {
     }
 
     // ---- window behaviour ----
+    // ---- drag a received row out to Explorer, the desktop or another app ----
+    Point downAt; int downRow = -1;
+    protected override void OnMouseDown(MouseEventArgs e) {
+        downRow = e.Button == MouseButtons.Left ? RowAt(e.Location) : -1;
+        downAt = e.Location;
+        base.OnMouseDown(e);
+    }
+
+    void DragOut(PhoneItem it) {
+        DataObject data;
+        if (it.Text != null) data = new DataObject(DataFormats.UnicodeText, it.Text);
+        else {
+            string have;
+            if (!fetched.TryGetValue(phone + "/" + Key(it), out have) || !File.Exists(have)) {
+                // shortcut: a file not yet on this PC is downloaded first and dragged on a second try; a virtual-file drag would skip the wait
+                Fetch(it, null, false, false);
+                SetStatus("Getting " + it.Name + "\u2026 drag it again when saved");
+                return;
+            }
+            data = new DataObject(DataFormats.FileDrop, new[] { have });
+        }
+        draggingOut = true;
+        try { DoDragDrop(data, DragDropEffects.Copy | DragDropEffects.Move); } finally { draggingOut = false; }
+    }
+
     protected override void OnDragEnter(DragEventArgs e) {
+        if (draggingOut) { e.Effect = DragDropEffects.None; return; }   // our own row: don't send it back to the phone
         bool can = e.Data.GetDataPresent(DataFormats.FileDrop) || e.Data.GetDataPresent(DataFormats.UnicodeText);
         e.Effect = can ? DragDropEffects.Copy : DragDropEffects.None;
         hot = can; Invalidate();
@@ -719,6 +765,13 @@ class Portal : Form {
     }
     bool gearHot;
     protected override void OnMouseMove(MouseEventArgs e) {
+        if (downRow >= 0 && downRow < items.Count && e.Button == MouseButtons.Left && phone != null
+            && (Math.Abs(e.X - downAt.X) > SystemInformation.DragSize.Width || Math.Abs(e.Y - downAt.Y) > SystemInformation.DragSize.Height)) {
+            var it = items[downRow];
+            downRow = -1;
+            DragOut(it);
+            return;
+        }
         int row = RowAt(e.Location);
         bool g = GearRect.Contains(e.Location);
         if (row != hoverRow || g != gearHot) { hoverRow = row; gearHot = g; Invalidate(); }

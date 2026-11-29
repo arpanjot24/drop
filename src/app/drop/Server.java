@@ -210,8 +210,7 @@ public class Server {
         } else if (method.equals("PUT") && target.equals("/up")) {
             String name = "file";
             for (String kv : query.split("&")) if (kv.startsWith("name=")) name = URLDecoder.decode(kv.substring(5), "UTF-8");
-            name = name.replace('/', '_').replace('\\', '_');
-            if (name.isEmpty() || name.startsWith(".")) name = "file" + name;
+            name = safePath(name);
             String saved = host.save(name, in, len);
             host.onFile(saved);
             send(out, "200 OK", "text/plain; charset=utf-8", saved.getBytes("UTF-8"));
@@ -231,6 +230,18 @@ public class Server {
         } else {
             send(out, "404 Not Found", "text/plain", "not found".getBytes("UTF-8"));
         }
+    }
+
+    /** "a/../b/./.x" -> "b/file.x": keeps a folder path from the sender but never lets it climb out. */
+    public static String safePath(String name) {
+        StringBuilder rel = new StringBuilder();
+        for (String seg : name.replace('\\', '/').split("/")) {
+            if (seg.isEmpty() || seg.equals(".") || seg.equals("..")) continue;
+            if (seg.startsWith(".")) seg = "file" + seg;
+            if (rel.length() > 0) rel.append('/');
+            rel.append(seg);
+        }
+        return rel.length() == 0 ? "file" : rel.toString();
     }
 
     private Item find(String id) {

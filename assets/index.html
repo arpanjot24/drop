@@ -23,7 +23,8 @@
   h2:has(#all:not([hidden])) { opacity: 1; }
 </style>
 <h1>Drop</h1>
-<div id="zone">Drop files anywhere, or click to choose<input id="pick" type="file" multiple hidden></div>
+<div id="zone">Drop files or folders anywhere, or click to choose<input id="pick" type="file" multiple hidden>
+  <br><a href="#" id="dirlink">or choose a folder</a><input id="pickdir" type="file" webkitdirectory hidden></div>
 <form id="tf"><textarea id="t" rows="1" placeholder="Text or link to send to phone"></textarea><button>Send</button></form>
 <div id="ups"></div>
 <h2>From phone <a id="all" href="/all.zip" hidden>Download all</a></h2>
@@ -40,7 +41,7 @@ function row(text, note) {
   r.append(a, b); return r;
 }
 function enqueue(files) {
-  for (const f of files) { const r = row(f.name, 'waiting'); $('ups').prepend(r); queue.push([f, r.lastChild]); }
+  for (const f of files) { const r = row(f.rel || f.webkitRelativePath || f.name, 'waiting'); $('ups').prepend(r); queue.push([f, r.lastChild]); }
   next();
 }
 function next() {
@@ -48,7 +49,7 @@ function next() {
   busy = true;
   const [f, note] = queue.shift();
   const x = new XMLHttpRequest();
-  x.open('PUT', '/up?name=' + encodeURIComponent(f.name));
+  x.open('PUT', '/up?name=' + encodeURIComponent(f.rel || f.webkitRelativePath || f.name));
   x.setRequestHeader('X-Drop', '1');
   x.upload.onprogress = e => note.textContent = Math.floor(e.loaded / e.total * 100) + '%';
   x.onloadend = () => { note.textContent = x.status == 200 ? 'sent ✓' : 'failed'; busy = false; next(); };
@@ -58,7 +59,22 @@ $('zone').onclick = () => $('pick').click();
 $('pick').onchange = e => { enqueue(e.target.files); e.target.value = ''; };
 addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('over'); });
 addEventListener('dragleave', () => document.body.classList.remove('over'));
-addEventListener('drop', e => { e.preventDefault(); document.body.classList.remove('over'); enqueue([...e.dataTransfer.files].filter(f => f.size || f.type)); });
+addEventListener('drop', async e => {
+  e.preventDefault(); document.body.classList.remove('over');
+  const entries = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);  // read now: the list empties after this event
+  if (!entries.length) return enqueue([...e.dataTransfer.files].filter(f => f.size || f.type));
+  const out = [];
+  for (const en of entries) await walk(en, '', out);
+  enqueue(out);
+});
+async function walk(en, path, out) {  // folders: upload each file as "Folder/sub/name"
+  if (en.isFile) { const f = await new Promise((ok, no) => en.file(ok, no)); f.rel = path + f.name; out.push(f); return; }
+  const r = en.createReader();
+  for (let batch; (batch = await new Promise((ok, no) => r.readEntries(ok, no))).length; )
+    for (const c of batch) await walk(c, path + en.name + '/', out);
+}
+$('dirlink').onclick = e => { e.preventDefault(); e.stopPropagation(); $('pickdir').click(); };
+$('pickdir').onchange = e => { enqueue(e.target.files); e.target.value = ''; };
 addEventListener('paste', e => { if (e.clipboardData.files.length) { e.preventDefault(); enqueue(e.clipboardData.files); } });
 
 async function sendText() {

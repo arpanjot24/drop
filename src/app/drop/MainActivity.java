@@ -35,6 +35,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.view.View;
@@ -155,13 +156,19 @@ public class MainActivity extends Activity implements Server.Host {
         } }), weighted(12));
         root.addView(btns, margins(-1, 16));
         LinearLayout btns2 = row();
+        btns2.addView(pill("Send folder", false, new View.OnClickListener() { public void onClick(View v) {
+            try { startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_FOLDER); }
+            catch (ActivityNotFoundException e) { toast("This phone can't pick folders"); }
+        } }), weighted(0));
         btns2.addView(pill("Send clipboard", false, new View.OnClickListener() { public void onClick(View v) {
             ClipData c = ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).getPrimaryClip();
             CharSequence t = c != null && c.getItemCount() > 0 ? c.getItemAt(0).coerceToText(MainActivity.this) : null;
             if (t == null || t.length() == 0) toast("Clipboard is empty"); else shareText(t.toString());
-        } }), weighted(0));
-        btns2.addView(pill("Nearby devices", false, new View.OnClickListener() { public void onClick(View v) { findNearby(); } }), weighted(12));
+        } }), weighted(12));
         root.addView(btns2, margins(-1, 12));
+        LinearLayout btns3 = row();
+        btns3.addView(pill("Nearby devices", false, new View.OnClickListener() { public void onClick(View v) { findNearby(); } }), weighted(0));
+        root.addView(btns3, margins(-1, 12));
 
         // Activity list
         LinearLayout sec = row();
@@ -258,6 +265,7 @@ public class MainActivity extends Activity implements Server.Host {
             return;
         }
         if (res != RESULT_OK || d == null) return;
+        if (req == REQ_FOLDER) { if (d.getData() != null) shareFolder(d.getData()); return; }
         if (d.getClipData() != null) {
             for (int i = 0; i < d.getClipData().getItemCount(); i++) shareFile(d.getClipData().getItemAt(i).getUri());
         } else if (d.getData() != null) shareFile(d.getData());
@@ -302,6 +310,42 @@ public class MainActivity extends Activity implements Server.Host {
         add(false, "↑ " + it.name, null, null, null).sid = it.id;
     }
 
+    /** Offer every file under a picked folder, keeping "Folder/sub/file" names so computers can rebuild it. */
+    private void shareFolder(final Uri tree) {
+        toast("Reading folder\u2026");
+        new Thread(new Runnable() { public void run() {
+            final ArrayList<Server.Item> found = new ArrayList<Server.Item>();
+            String rootId = DocumentsContract.getTreeDocumentId(tree), top = "Folder";
+            try (Cursor c = getContentResolver().query(DocumentsContract.buildDocumentUriUsingTree(tree, rootId),
+                    new String[] { DocumentsContract.Document.COLUMN_DISPLAY_NAME }, null, null, null)) {
+                if (c != null && c.moveToFirst() && c.getString(0) != null) top = Server.safePath(c.getString(0)).replace('/', '_');
+            } catch (Exception e) { }
+            walk(tree, rootId, top, found);
+            final String folder = top;
+            main.post(new Runnable() { public void run() {
+                if (server == null) return;
+                for (Server.Item it : found) server.add(it);
+                add(false, "\u2191 " + folder + "  (" + found.size() + " files)", null, null, null);
+            } });
+        } }, "drop-folder").start();
+    }
+
+    private void walk(Uri tree, String docId, String prefix, ArrayList<Server.Item> out) {
+        String[] cols = { DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_SIZE };
+        try (Cursor c = getContentResolver().query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId), cols, null, null, null)) {
+            while (c != null && c.moveToNext()) {
+                String rel = prefix + "/" + Server.safePath(c.getString(1) == null ? "file" : c.getString(1)).replace('/', '_');
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2))) { walk(tree, c.getString(0), rel, out); continue; }
+                Server.Item it = new Server.Item();
+                it.uri = DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0)).toString();
+                it.name = rel;
+                if (!c.isNull(3)) it.size = c.getLong(3);
+                out.add(it);
+            }
+        } catch (Exception e) { }
+    }
+
     private void shareText(String t) {
         Server.Item it = new Server.Item();
         it.text = t;
@@ -328,10 +372,12 @@ public class MainActivity extends Activity implements Server.Host {
     public String save(String name, InputStream in, long len) throws IOException {
         ContentResolver cr = getContentResolver();
         ContentValues v = new ContentValues();
-        v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-        String mime = URLConnection.guessContentTypeFromName(name);
+        int slash = name.lastIndexOf('/');   // name is already Server.safePath'd: "folder/sub/file.jpg"
+        String base = name.substring(slash + 1);
+        v.put(MediaStore.MediaColumns.DISPLAY_NAME, base);
+        String mime = URLConnection.guessContentTypeFromName(base);
         if (mime != null) v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
-        v.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/Drop");
+        v.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/Drop" + (slash < 0 ? "" : "/" + name.substring(0, slash)));
         v.put(MediaStore.MediaColumns.IS_PENDING, 1);
         Uri u = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
         if (u == null) throw new IOException("cannot create file");
@@ -680,7 +726,7 @@ public class MainActivity extends Activity implements Server.Host {
         return lp;
     }
 
-    private static final int REQ_DELETE = 2;
+    private static final int REQ_DELETE = 2, REQ_FOLDER = 3;
     private Entry pendingDelete;
 
     private void confirmDelete(final Entry e) {
